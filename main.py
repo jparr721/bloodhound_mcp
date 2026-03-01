@@ -8,6 +8,7 @@ Trying to be more token iffecient
 
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -2530,7 +2531,20 @@ def offensive_query_library() -> str:
     RETURN t.name AS target, labels(t) AS target_type, type(r) AS permission
     LIMIT 100
     """
-
-
 if __name__ == "__main__":
-    mcp.run()
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+
+    if transport in ("http", "streamable-http"):
+        host = os.environ.get("MCP_HOST", "0.0.0.0")
+        port = int(os.environ.get("MCP_PORT", "8000"))
+        mcp.settings.host = host
+        mcp.settings.port = port
+        mcp.run(transport="streamable-http")
+    elif transport == "sse":
+        host = os.environ.get("MCP_HOST", "0.0.0.0")
+        port = int(os.environ.get("MCP_PORT", "8000"))
+        mcp.settings.host = host
+        mcp.settings.port = port
+        mcp.run(transport="sse")
+    else:
+        mcp.run()
