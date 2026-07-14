@@ -1120,8 +1120,7 @@ def custom_nodes(
             if not validation["valid"]:
                 return {
                     "error": (
-                        "Invalid icon config: "
-                        f"{_validation_error_message(validation)}"
+                        f"Invalid icon config: {_validation_error_message(validation)}"
                     )
                 }
         return bloodhound_api.custom_nodes.update_custom_node(kind_name, config)
@@ -1152,10 +1151,12 @@ def custom_nodes(
         normalized_extension_id = int(extension_id)
         result = _extension_call(
             f"/api/v2/extensions/{normalized_extension_id}",
-            lambda: bloodhound_api.opengraph_extensions.delete_extension(
-                normalized_extension_id
-            )
-            or {"status": "deleted", "extension_id": normalized_extension_id},
+            lambda: (
+                bloodhound_api.opengraph_extensions.delete_extension(
+                    normalized_extension_id
+                )
+                or {"status": "deleted", "extension_id": normalized_extension_id}
+            ),
         )
         return result
 
@@ -2531,6 +2532,8 @@ def offensive_query_library() -> str:
     RETURN t.name AS target, labels(t) AS target_type, type(r) AS permission
     LIMIT 100
     """
+
+
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
 
