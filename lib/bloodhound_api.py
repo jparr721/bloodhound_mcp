@@ -45,6 +45,10 @@ class BloodhoundAPIError(BloodhoundError):
 
 
 class BloodhoundBaseClient:
+    REQUEST_TIMEOUT = (10, 60)
+    UPLOAD_TIMEOUT = (10, 600)
+    FILE_CHUNK_SIZE = 1024 * 1024
+
     def __init__(
         self,
         domain: str = None,
@@ -144,8 +148,56 @@ class BloodhoundBaseClient:
                     "Content-Type": content_type,
                 },
                 data=body,
+                timeout=self.REQUEST_TIMEOUT,
             )
-        except requests.exceptions.ConnectionError as e:
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ) as e:
+            raise BloodhoundConnectionError(f"Failed to connect to BloodHound API: {e}")
+
+    def _request_file(
+        self,
+        method: str,
+        uri: str,
+        path: Path,
+        content_type: str,
+    ) -> requests.Response:
+        """Make a signed request while streaming a file from disk."""
+        digester = hmac.new(self.token_key.encode(), None, hashlib.sha256)
+        digester.update(f"{method}{uri}".encode())
+        digester = hmac.new(digester.digest(), None, hashlib.sha256)
+
+        datetime_formatted = datetime.datetime.now().astimezone().isoformat("T")
+        digester.update(datetime_formatted[:13].encode())
+        digester = hmac.new(digester.digest(), None, hashlib.sha256)
+
+        with path.open("rb") as source:
+            while chunk := source.read(self.FILE_CHUNK_SIZE):
+                digester.update(chunk)
+
+        headers = {
+            "User-Agent": "bloodhound-api-client 0.1",
+            "Authorization": f"bhesignature {self.token_id}",
+            "RequestDate": datetime_formatted,
+            "Signature": base64.b64encode(digester.digest()),
+            "Content-Type": content_type,
+            "Content-Length": str(path.stat().st_size),
+        }
+
+        try:
+            with path.open("rb") as source:
+                return requests.request(
+                    method=method,
+                    url=self._format_url(uri),
+                    headers=headers,
+                    data=source,
+                    timeout=self.UPLOAD_TIMEOUT,
+                )
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ) as e:
             raise BloodhoundConnectionError(f"Failed to connect to BloodHound API: {e}")
 
     def request(
@@ -235,6 +287,25 @@ class BloodhoundBaseClient:
                 pass
             raise BloodhoundAPIError(error_msg, response=response)
 
+    def raw_file_request(
+        self,
+        method: str,
+        uri: str,
+        path: Path,
+        content_type: str,
+    ) -> requests.Response:
+        """Make a raw request whose signed body is streamed from a file."""
+        response = self._request_file(method, uri, path, content_type)
+
+        try:
+            response.raise_for_status()
+            return response
+        except requests.exceptions.HTTPError as e:
+            raise BloodhoundAPIError(
+                "BloodHound file upload failed",
+                response=response,
+            ) from e
+
 
 class FileUploadClient:
     """Client for uploading SharpHound/AzureHound collection files to BloodHound CE."""
@@ -276,9 +347,44 @@ class FileUploadClient:
             content_type=content_type,
         )
 
+    def upload_file_path(self, job_id: int, path: Path, content_type: str) -> None:
+        """Stream one collection file into an existing upload job."""
+        self._validate_file(path)
+        self.base_client.raw_file_request(
+            "POST",
+            f"/api/v2/file-upload/{job_id}",
+            path=path,
+            content_type=content_type,
+        )
+
     def end_upload(self, job_id: int) -> None:
         """Finalize an upload job and trigger ingest processing."""
         self.base_client.raw_request("POST", f"/api/v2/file-upload/{job_id}/end")
+
+    async def upload_collection_url_async(
+        self,
+        collection_url: str,
+        file_name: str,
+        expected_sha256: Optional[str],
+        timeout_seconds: int,
+    ) -> Dict[str, Any]:
+        """Download a Warlock collection and wait for BloodHound ingestion."""
+        from lib.collection_upload import CollectionUploadClient
+
+        uploader = CollectionUploadClient(self.base_client, self.MAX_FILE_SIZE)
+        return await uploader.upload_collection_url(
+            collection_url=collection_url,
+            file_name=file_name,
+            expected_sha256=expected_sha256,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def validate_collection_upload_configuration(self) -> None:
+        """Validate configuration required to advertise URL-backed uploads."""
+        from lib.collection_upload import CollectionUploadClient
+
+        uploader = CollectionUploadClient(self.base_client, self.MAX_FILE_SIZE)
+        uploader.configured_warlock_origin()
 
     def upload_collection_file(self, file_path: str) -> Dict[str, Any]:
         """
@@ -296,16 +402,14 @@ class FileUploadClient:
         content_type = (
             "application/zip" if path.suffix.lower() == ".zip" else "application/json"
         )
-        file_data = path.read_bytes()
-
         job_id = self.start_upload()
-        self.upload_file(job_id, file_data, content_type)
+        self.upload_file_path(job_id, path, content_type)
         self.end_upload(job_id)
 
         return {
             "job_id": job_id,
             "file_name": path.name,
-            "file_size_bytes": len(file_data),
+            "file_size_bytes": path.stat().st_size,
             "content_type": content_type,
             "status": "upload_complete",
         }
@@ -1821,6 +1925,37 @@ class CypherClient:
 
     def __init__(self, base_client: BloodhoundBaseClient):
         self.base_client = base_client
+
+    def assert_read_only_query_authority(self) -> None:
+        """Reject arbitrary Cypher when the configured identity may mutate the graph."""
+        response = self.base_client.request("GET", "/api/v2/self")
+        requester = response.get("data")
+        if not isinstance(requester, dict):
+            raise BloodhoundError("BloodHound returned invalid requester details")
+        roles = requester.get("roles")
+        if not isinstance(roles, list):
+            raise BloodhoundError("BloodHound requester roles are unavailable")
+        for role in roles:
+            if not isinstance(role, dict):
+                raise BloodhoundError("BloodHound returned an invalid requester role")
+            permissions = role.get("permissions")
+            if not isinstance(permissions, list):
+                raise BloodhoundError(
+                    "BloodHound requester permissions are unavailable"
+                )
+            for permission in permissions:
+                if not isinstance(permission, dict):
+                    raise BloodhoundError(
+                        "BloodHound returned an invalid requester permission"
+                    )
+                if (
+                    permission.get("authority") == "graphdb"
+                    and permission.get("name") == "Mutate"
+                ):
+                    raise BloodhoundError(
+                        "Cypher queries require a BloodHound identity without "
+                        "the graphdb/Mutate permission"
+                    )
 
     def run_query(self, query: str, include_properties: bool = True) -> Dict[str, Any]:
         """

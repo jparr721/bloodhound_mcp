@@ -12,7 +12,7 @@ A Model Context Protocol (MCP) server that connects LLMs to BloodHound Community
 
 ## How It Works
 
-The server exposes BloodHound CE's REST API and Neo4j graph through a set of **13 composite MCP tools**, **10 reference resources**, and a **system prompt** tuned for offensive security analysis.
+The server exposes BloodHound CE's REST API and Neo4j graph through a set of **13 MCP tools**, **10 reference resources**, and a **system prompt** tuned for offensive security analysis. Configuring `WARLOCK_API_ORIGIN` adds the `upload_collection` tool.
 
 ### Composite Tools
 
@@ -33,6 +33,7 @@ Each tool uses an `info_type` parameter to select what data is returned, keeping
 | `asset_groups` | `list`, `members`, `custom_selectors` |
 | `custom_nodes` | `list`, `get`, `create`, `update`, `delete`, `validate_icon`, `extension_list`, `extension_upsert`, `extension_delete`, `extension_edges` |
 | `file_upload` | `upload`, `start_job`, `upload_to_job`, `end_job` |
+| `upload_collection` | Downloads one Warlock collection capability URL, uploads it, and waits for terminal ingestion status |
 
 ### Resources
 
@@ -86,6 +87,7 @@ Create a `.env` file in the project root:
 BLOODHOUND_DOMAIN=your-bloodhound-instance.domain.com
 BLOODHOUND_TOKEN_ID=your-token-id
 BLOODHOUND_TOKEN_KEY=your-token-key
+WARLOCK_API_ORIGIN=https://api.your-warlock.example
 ```
 
 The server defaults to `https` on port `443`. Override if needed:
@@ -94,6 +96,19 @@ The server defaults to `https` on port `443`. Override if needed:
 BLOODHOUND_PORT=8080
 BLOODHOUND_SCHEME=http
 ```
+
+`WARLOCK_API_ORIGIN` is required only for `upload_collection`. It must be the
+exact public HTTPS origin that serves
+`/api/mcp/bloodhound/collection`. Capability URLs from other origins or paths
+are rejected. Redirects, private DNS answers, environment proxies, and netrc
+credentials are not used for collection downloads. The tool is not advertised
+when this variable is absent, so Warlock connection validation fails closed.
+
+The configured BloodHound identity must omit the `graphdb/Mutate` permission.
+The MCP server checks `/api/v2/self` before every raw Cypher run and refuses the
+query if that permission is present. Grant the read permissions needed for
+analysis plus `graphdb/IngestManage` and `graphdb/IngestRead` for collection
+uploads and status polling.
 
 ---
 
@@ -151,6 +166,7 @@ The server can also run as a standalone HTTP service instead of a stdio subproce
 | `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio`, `http` (streamable-http), or `sse` |
 | `MCP_HOST` | `0.0.0.0` | Bind address for HTTP/SSE mode |
 | `MCP_PORT` | `8000` | Port for HTTP/SSE mode |
+| `WARLOCK_API_ORIGIN` | none | Required exact HTTPS origin for Warlock collection uploads |
 
 **Run locally with HTTP transport:**
 ```bash
