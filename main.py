@@ -11,18 +11,20 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 
 # Import FastMCP
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 # Import Bloodhound API client
 from lib.bloodhound_api import (
     BloodhoundAPI,
     BloodhoundAPIError,
     BloodhoundConnectionError,
+    BloodhoundError,
 )
 
 # Set up logging
@@ -40,6 +42,7 @@ AGGREGATION_PATTERN = re.compile(
 
 # Load environment variables
 load_dotenv()
+WARLOCK_MODE = bool(os.getenv("WARLOCK_API_ORIGIN"))
 
 # Initialize the MCP server and Bloodhound API client
 mcp = FastMCP("bloodhound_mcp")
@@ -88,7 +91,7 @@ def bloodhound_assistant() -> str:
     2. Use composite tools to drill into specific objects or request all information about the object
     3. Use cypher_query(info_type="run") for advanced cross-domain analysis
     4. Use custom_nodes to manage legacy OpenGraph custom node display configs and BloodHound v9 extension schemas
-    5. Use file_upload(info_type="upload", file_path="...") to ingest SharpHound/AzureHound collection data (.zip or .json)
+    5. Use upload_collection for a Warlock-hosted collection, or file_upload for a local .zip or .json path
     6. For Azure: prefer Cypher queries over REST API tools
     7. For OpenGraph: prompt the user for OpenGraph schema and example queries, then use these to create Cypher queries
 
@@ -690,6 +693,8 @@ def cypher_query(
 def _cypher_run(query: str, include_properties: bool = True) -> str:
     """Execute a Cypher query with proper HTTP Status interpretation"""
     try:
+        if WARLOCK_MODE:
+            bloodhound_api.cypher.assert_read_only_query_authority()
         result = bloodhound_api.cypher.run_query(query, include_properties)
         compatibility = _cypher_query_compatibility(query)
         # handle metadat enriched resposne formmat
@@ -714,6 +719,8 @@ def _cypher_run(query: str, include_properties: bool = True) -> str:
         )
     except BloodhoundAPIError as e:
         return json.dumps(_cypher_api_error_response(e))
+    except BloodhoundError as e:
+        return json.dumps({"error": str(e)})
 
 
 def _api_error_status(error: BloodhoundAPIError) -> int | None:
@@ -1268,12 +1275,11 @@ def _upload_to_job(job_id: int, file_path: str) -> dict:
     content_type = (
         "application/zip" if path.suffix.lower() == ".zip" else "application/json"
     )
-    file_data = path.read_bytes()
-    bloodhound_api.file_upload.upload_file(job_id, file_data, content_type)
+    bloodhound_api.file_upload.upload_file_path(job_id, path, content_type)
     return {
         "job_id": job_id,
         "file_name": path.name,
-        "file_size_bytes": len(file_data),
+        "file_size_bytes": path.stat().st_size,
         "status": "uploaded",
     }
 
@@ -1309,6 +1315,47 @@ def file_upload(
         ),
     }
     return _handle_tool_call(info_type, handlers)
+
+
+async def upload_collection(
+    collection_url: str,
+    file_name: str,
+    expected_sha256: Optional[str] = None,
+    timeout_seconds: int = 900,
+) -> str:
+    """Ingest one collection from Warlock and wait for BloodHound completion.
+
+    Args:
+        collection_url: short-lived Warlock HTTPS capability URL
+        file_name: base file name ending in .zip or .json
+        expected_sha256: optional SHA-256 digest for the downloaded bytes
+        timeout_seconds: maximum ingestion wait, from 1 through 3600 seconds
+    """
+    try:
+        result = await bloodhound_api.file_upload.upload_collection_url_async(
+            collection_url=collection_url,
+            file_name=file_name,
+            expected_sha256=expected_sha256,
+            timeout_seconds=timeout_seconds,
+        )
+        return json.dumps({"info_type": "upload_collection", "data": result})
+    except ValueError as error:
+        raise ToolError(f"Collection upload validation failed: {error}") from error
+    except BloodhoundConnectionError as error:
+        raise ToolError("Collection upload connection failed") from error
+    except TimeoutError as error:
+        raise ToolError(str(error)) from error
+    except BloodhoundError as error:
+        raise ToolError(str(error)) from error
+    except Exception as error:
+        logger.exception("Unexpected Warlock collection upload failure")
+        raise ToolError("Collection upload failed") from error
+
+
+if WARLOCK_MODE:
+    bloodhound_api.file_upload.validate_collection_upload_configuration()
+    bloodhound_api.cypher.assert_read_only_query_authority()
+    mcp.tool()(upload_collection)
 
 
 # MCP Resources
